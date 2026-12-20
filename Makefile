@@ -120,6 +120,25 @@ deploy-kind: operator-sdk
 undeploy-kind: operator-sdk
 	OPERATOR_SDK=$(OPERATOR_SDK) hack/kind-olm-deploy.sh cleanup
 
+# MultiKueue on kind: a hub plus training (Job, JobSet) and inference (LWS, Deployment)
+# workers. See hack/kind-multikueue.sh for variables (HUB_CLUSTER, TRAINING_CLUSTER, ...).
+.PHONY: deploy-kind-multikueue
+deploy-kind-multikueue: operator-sdk
+	OPERATOR_SDK=$(OPERATOR_SDK) hack/kind-multikueue.sh deploy
+	hack/kind-multikueue.sh connect
+
+.PHONY: test-kind-multikueue
+test-kind-multikueue:
+	hack/kind-multikueue.sh test
+
+.PHONY: cleanup-test-kind-multikueue
+cleanup-test-kind-multikueue:
+	hack/kind-multikueue.sh cleanup-test
+
+.PHONY: undeploy-kind-multikueue
+undeploy-kind-multikueue:
+	hack/kind-multikueue.sh delete
+
 # Below targets require you to login to your registry
 .PHONY: operator-build
 operator-build:
