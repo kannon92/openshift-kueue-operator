@@ -2,8 +2,10 @@
 # Build a MultiKueue environment on kind: one manager (hub) and two workers, one for
 # training (Job, JobSet) and one for inference (LeaderWorkerSet, Deployment).
 #
-# Every cluster gets OLM, cert-manager, the JobSet and LWS operators and kueue-operator
-# via hack/kind-olm-deploy.sh. The hub reaches each worker through a kubeconfig Secret.
+# Clusters: a hub, a training worker and two inference workers. The second inference
+# worker runs the LeaderWorkerSet operator from another channel (stable-v1.0 by default,
+# the others stable-v1.1). Every cluster gets OLM, cert-manager, the JobSet and LWS
+# operators and kueue-operator via hack/kind-olm-deploy.sh. The hub reaches each worker through a kubeconfig Secret.
 # Two ways to create those Secrets (MK_CONNECT):
 #
 #   addon   (default) Register the workers with an upstream Open Cluster Management hub
@@ -16,18 +18,30 @@
 #   secret  Create a scoped service account on each worker and the hub Secret by hand.
 #
 # Routing is done with two hub ClusterQueues, each with its own MultiKueue AdmissionCheck
-# whose MultiKueueConfig lists a single worker:
+# whose MultiKueueConfig lists the workers of one role:
 #
 #   LocalQueue training-queue  -> CQ training-cq  -> AC multikueue-training  -> <training worker>
-#   LocalQueue inference-queue -> CQ inference-cq -> AC multikueue-inference -> <inference worker>
+#   LocalQueue inference-queue -> CQ inference-cq -> AC multikueue-inference -> <both inference workers>
 #
 # In addon mode the MultiKueueConfig is <role>-placement, generated from a Placement that
 # selects ManagedClusters labeled workload-type=<role>.
+#
+# Targeting one inference worker from the same ClusterQueue: Kueue refuses a MultiKueue
+# AdmissionCheck limited to some flavors (MultiKueueAdmissionCheckAppliedPerFlavor), so
+# the choice is made on the workers instead. Each inference worker's nodes, ManagedCluster
+# and ResourceFlavor carry lws-operator=<v1.0|v1.1>. MultiKueue offers a workload to both
+# workers; one with a nodeSelector lws-operator=v1.0 only fits the flavor of the v1.0
+# worker, so only that worker admits it. Workloads without the selector run on either.
 #
 # Environment variables:
 #   HUB_CLUSTER        kind cluster name of the manager      (default: mk-hub)
 #   TRAINING_CLUSTER   kind cluster name of training worker  (default: mk-training)
 #   INFERENCE_CLUSTER  kind cluster name of inference worker (default: mk-inference)
+#   INFERENCE2_CLUSTER kind cluster name of second inference worker (default: mk-inference-2)
+#   LWS_CHANNEL        LWS operator channel on all but the second inference worker
+#                      (default: stable-v1.1)
+#   INFERENCE2_LWS_CHANNEL  LWS operator channel on the second inference worker
+#                      (default: stable-v1.0)
 #   DEMO_NAMESPACE     namespace for queues and test workloads (default: multikueue-demo)
 #   KUEUE_CR           Kueue CR used on every cluster (default: hack/manifests/kueue-multikueue.yaml)
 #   MK_CONNECT         addon|secret, how setup connects the clusters (default: addon)
@@ -45,13 +59,16 @@
 #   hack/kind-multikueue.sh test      # submit Job/JobSet/LWS/Deployment and check placement
 #   hack/kind-multikueue.sh cleanup-test  # delete the test workloads
 #   hack/kind-multikueue.sh ocm-cleanup   # unregister the workers and remove OCM from every cluster
-#   hack/kind-multikueue.sh delete    # delete the three kind clusters
+#   hack/kind-multikueue.sh delete    # delete the kind clusters
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 HUB=${HUB_CLUSTER:-mk-hub}
 TRAINING=${TRAINING_CLUSTER:-mk-training}
 INFERENCE=${INFERENCE_CLUSTER:-mk-inference}
+INFERENCE2=${INFERENCE2_CLUSTER:-mk-inference-2}
+LWS_CHANNEL=${LWS_CHANNEL:-stable-v1.1}
+INFERENCE2_LWS_CHANNEL=${INFERENCE2_LWS_CHANNEL:-stable-v1.0}
 NS=${DEMO_NAMESPACE:-multikueue-demo}
 KUEUE_NS=openshift-kueue-operator
 export KUEUE_CR=${KUEUE_CR:-${REPO_ROOT}/hack/manifests/kueue-multikueue.yaml}
@@ -70,29 +87,52 @@ fi
 log() { echo "==> $*"; }
 on() { local c=$1; shift; kubectl --context "kind-${c}" "$@"; }
 
-# role of each worker: cluster|queue suffix
-WORKERS=("${TRAINING}|training" "${INFERENCE}|inference")
+CLUSTERS=("${HUB}" "${TRAINING}" "${INFERENCE}" "${INFERENCE2}")
+# Each worker: cluster|role (queue name prefix)|lws-operator label, empty for none
+WORKERS=(
+  "${TRAINING}|training|"
+  "${INFERENCE}|inference|${LWS_CHANNEL#stable-}"
+  "${INFERENCE2}|inference|${INFERENCE2_LWS_CHANNEL#stable-}"
+)
+ROLES=(training inference)
+LWS_LABEL=lws-operator
+PINNED_LWS=${INFERENCE2_LWS_CHANNEL#stable-}
+
+lws_channel() { [[ $1 == "${INFERENCE2}" ]] && echo "${INFERENCE2_LWS_CHANNEL}" || echo "${LWS_CHANNEL}"; }
+
+# Clusters (JSON list) of the workers with a role.
+role_clusters() {
+  local w c role lws out=()
+  for w in "${WORKERS[@]}"; do
+    IFS='|' read -r c role lws <<<"${w}"
+    [[ ${role} == "$1" ]] && out+=("\"${c}\"")
+  done
+  (IFS=,; echo "[${out[*]}]")
+}
 
 deploy() {
   local tmp c pids=() rc=0
   tmp=$(mktemp -d)
-  for c in "${HUB}" "${TRAINING}" "${INFERENCE}"; do
-    log "Deploying ${c} (log: ${tmp}/${c}.log)"
+  for c in "${CLUSTERS[@]}"; do
+    log "Deploying ${c}, LWS operator $(lws_channel "${c}") (log: ${tmp}/${c}.log)"
     # A private kubeconfig per run: kind-olm-deploy.sh switches the current context.
-    KUBECONFIG="${tmp}/${c}.kubeconfig" KIND_CLUSTER_NAME="${c}" \
+    KUBECONFIG="${tmp}/${c}.kubeconfig" KIND_CLUSTER_NAME="${c}" LWS_CHANNEL="$(lws_channel "${c}")" \
       "${REPO_ROOT}/hack/kind-olm-deploy.sh" deploy >"${tmp}/${c}.log" 2>&1 &
     pids+=($!)
     sleep 15
   done
   for pid in "${pids[@]}"; do wait "${pid}" || rc=1; done
-  for c in "${HUB}" "${TRAINING}" "${INFERENCE}"; do
+  for c in "${CLUSTERS[@]}"; do
     kind export kubeconfig --name "${c}"
     tail -4 "${tmp}/${c}.log"
   done
   [[ ${rc} == 0 ]] || { echo "a deploy failed; see ${tmp}" >&2; exit 1; }
 }
 
-queues_yaml() { # <cq> <lq> [admission check]
+queues_yaml() { # <cq> <lq> [admission check] [lws-operator label]
+  local flavor=default-flavor
+  # A worker flavor of its own: kueue-addon keeps default-flavor in its own shape.
+  [[ -n "${4:-}" ]] && flavor="lws-${4//./-}"
   cat <<EOF
 apiVersion: v1
 kind: Namespace
@@ -104,7 +144,16 @@ metadata:
 apiVersion: ${API}
 kind: ResourceFlavor
 metadata:
-  name: default-flavor
+  name: ${flavor}
+EOF
+  if [[ -n "${4:-}" ]]; then
+    cat <<EOF
+spec:
+  nodeLabels:
+    ${LWS_LABEL}: ${4}
+EOF
+  fi
+  cat <<EOF
 ---
 apiVersion: ${API}
 kind: ClusterQueue
@@ -115,7 +164,7 @@ spec:
   resourceGroups:
   - coveredResources: ["cpu", "memory"]
     flavors:
-    - name: default-flavor
+    - name: ${flavor}
       resources:
       - name: cpu
         nominalQuota: "4"
@@ -228,15 +277,23 @@ EOF
   )
 }
 
+# Label an inference worker's nodes with its LWS operator line, so that pods pinned to
+# it with a nodeSelector can schedule.
+label_worker_nodes() { # <cluster> <lws>
+  [[ -n "$2" ]] || return 0
+  on "$1" label nodes --all "${LWS_LABEL}=$2" --overwrite >/dev/null
+}
+
 connect() {
-  local w c role tmp
+  local w c role lws tmp
   tmp=$(mktemp -d)
   trap 'rm -rf "${tmp}"' RETURN
   for w in "${WORKERS[@]}"; do
-    IFS='|' read -r c role <<<"${w}"
+    IFS='|' read -r c role lws <<<"${w}"
     log "Worker ${c} (${role}): service account, RBAC and queues"
     worker_identity_yaml | on "${c}" apply -f -
-    queues_yaml "${role}-cq" "${role}-queue" | on "${c}" apply -f -
+    label_worker_nodes "${c}" "${lws}"
+    queues_yaml "${role}-cq" "${role}-queue" "" "${lws}" | on "${c}" apply -f -
 
     log "Hub Secret ${c}-kubeconfig"
     worker_kubeconfig "${c}" "${tmp}/${c}"
@@ -256,13 +313,17 @@ spec:
     kubeConfig:
       locationType: Secret
       location: ${c}-kubeconfig
----
+EOF
+  done
+
+  for role in "${ROLES[@]}"; do
+    on "${HUB}" apply -f - <<EOF
 apiVersion: ${API}
 kind: MultiKueueConfig
 metadata:
   name: ${role}-config
 spec:
-  clusters: ["${c}"]
+  clusters: $(role_clusters "${role}")
 ---
 apiVersion: ${API}
 kind: AdmissionCheck
@@ -306,7 +367,7 @@ ocm() {
     clusteradm init --wait --context "kind-${HUB}" >/dev/null
   fi
 
-  local token hub_api w c role pending=()
+  local token hub_api w c role lws pending=()
   token=$(clusteradm get token --context "kind-${HUB}" --output=json | jq -r '."hub-token"')
   [[ -n "${token}" && "${token}" != null ]] || { echo "could not read the OCM join token" >&2; exit 1; }
   # clusteradm fetches cluster-info from the host, so it needs the host-side URL;
@@ -314,7 +375,7 @@ ocm() {
   hub_api=$(kind get kubeconfig --name "${HUB}" | yq -r '.clusters[0].cluster.server')
 
   for w in "${WORKERS[@]}"; do
-    IFS='|' read -r c role <<<"${w}"
+    IFS='|' read -r c role lws <<<"${w}"
     if on "${c}" get klusterlet klusterlet >/dev/null 2>&1; then
       log "${c} already has a klusterlet"
     else
@@ -362,9 +423,9 @@ EOF
 }
 
 ocm_cleanup() {
-  local w c role
+  local w c role lws
   for w in "${WORKERS[@]}"; do
-    IFS='|' read -r c role <<<"${w}"
+    IFS='|' read -r c role lws <<<"${w}"
     if on "${c}" get klusterlet klusterlet >/dev/null 2>&1; then
       log "Unjoining ${c}"
       clusteradm unjoin --context "kind-${c}" --cluster-name "${c}"
@@ -384,7 +445,7 @@ ocm_cleanup() {
     fi
   fi
   # clusteradm returns while the namespaces still terminate; a new init would then fail.
-  for c in "${HUB}" "${TRAINING}" "${INFERENCE}"; do
+  for c in "${CLUSTERS[@]}"; do
     log "Waiting for the OCM namespaces on ${c} to go away"
     timeout 300s bash -c "while kubectl --context kind-${c} get ns -o name | grep -q '^namespace/open-cluster-management'; do sleep 5; done"
   done
@@ -418,21 +479,24 @@ connect_addon() {
     --set kueue.namespace="${KUEUE_NS}" --wait
   on "${HUB}" -n "${OCM_ADDON_NS}" rollout status deploy/kueue-addon-controller --timeout=300s
 
-  local w c role
+  local w c role lws
   for w in "${WORKERS[@]}"; do
-    IFS='|' read -r c role <<<"${w}"
+    IFS='|' read -r c role lws <<<"${w}"
     log "Waiting for the OCM addons on ${c}"
     for addon in managed-serviceaccount multicluster-kueue-manager; do
       timeout 300s bash -c "until kubectl --context kind-${HUB} -n ${c} get managedclusteraddon ${addon} >/dev/null 2>&1; do sleep 5; done"
       on "${HUB}" -n "${c}" wait "managedclusteraddon/${addon}" --for=condition=Available --timeout=300s
     done
 
-    log "Worker ${c} (${role}): label and queues"
-    on "${HUB}" label managedcluster "${c}" "workload-type=${role}" --overwrite
+    log "Worker ${c} (${role}${lws:+, ${LWS_LABEL}=${lws}}): labels and queues"
+    on "${HUB}" label managedcluster "${c}" "workload-type=${role}" ${lws:+"${LWS_LABEL}=${lws}"} --overwrite
+    label_worker_nodes "${c}" "${lws}"
     # The addon puts one generic ClusterQueue/LocalQueue on every worker; routing needs a
     # LocalQueue named like the hub one, so create the role-specific queues directly.
-    queues_yaml "${role}-cq" "${role}-queue" | on "${c}" apply -f -
+    queues_yaml "${role}-cq" "${role}-queue" "" "${lws}" | on "${c}" apply -f -
+  done
 
+  for role in "${ROLES[@]}"; do
     log "Hub: Placement, AdmissionChecks and queues for ${role}"
     on "${HUB}" apply -f - <<EOF
 apiVersion: cluster.open-cluster-management.io/v1beta1
@@ -481,9 +545,10 @@ EOF
   done
 
   log "Waiting for kueue-addon to generate the MultiKueue objects"
-  for w in "${WORKERS[@]}"; do
-    IFS='|' read -r c role <<<"${w}"
-    timeout 300s bash -c "until [ \"\$(kubectl --context kind-${HUB} get multikueueconfig ${role}-placement -o jsonpath='{.spec.clusters}' 2>/dev/null)\" != '' ]; do sleep 5; done" \
+  local want
+  for role in "${ROLES[@]}"; do
+    want=$(role_clusters "${role}" | jq -c sort)
+    timeout 300s bash -c "until [ \"\$(kubectl --context kind-${HUB} get multikueueconfig ${role}-placement -o json 2>/dev/null | jq -c '.spec.clusters | sort')\" = '${want}' ]; do sleep 5; done" \
       || { echo "MultiKueueConfig ${role}-placement was not generated" >&2; exit 1; }
     on "${HUB}" get multikueueconfig "${role}-placement" -o jsonpath="{.metadata.name}: {.spec.clusters}{'\n'}"
   done
@@ -585,6 +650,26 @@ $(echo "${POD_SPEC_SNIPPET}" | sed 's/^/  /')
           command: ["/agnhost"]
 $(echo "${CONTAINER_TAIL}" | sed 's/^/  /')
 ---
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: infer-pinned-lws
+  namespace: ${NS}
+  labels:
+    kueue.x-k8s.io/queue-name: inference-queue
+spec:
+  replicas: 1
+  leaderWorkerTemplate:
+    size: 2
+    workerTemplate:
+      spec:
+        nodeSelector:
+          ${LWS_LABEL}: ${PINNED_LWS}
+$(echo "${POD_SPEC_SNIPPET}" | sed 's/^/  /')
+          args: ["pause"]
+          command: ["/agnhost"]
+$(echo "${CONTAINER_TAIL}" | sed 's/^/  /')
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -616,11 +701,11 @@ placements() { # <owner prefix>
       "\(.metadata.name) admitted=\([.status.conditions[]? | select(.type=="Admitted")][0].status // "-") cluster=\(.status.clusterName // "-")"'
 }
 
-expect_on() { # <owner prefix> <cluster>
+expect_on() { # <owner prefix> <cluster regex>
   local p=$1 want=$2 out
   for _ in $(seq 60); do
     out=$(placements "${p}")
-    if [[ -n "${out}" ]] && ! grep -qv "admitted=True cluster=${want}$" <<<"${out}"; then
+    if [[ -n "${out}" ]] && ! grep -Eqv "admitted=True cluster=(${want})$" <<<"${out}"; then
       echo "PASS ${p}: ${out//$'\n'/; }"
       return 0
     fi
@@ -638,16 +723,22 @@ run_test() {
   test_workloads | on "${HUB}" apply -f -
   expect_on job-train-job "${TRAINING}" || rc=1
   expect_on jobset-train-jobset "${TRAINING}" || rc=1
-  expect_on leaderworkerset-infer-lws "${INFERENCE}" || rc=1
-  expect_on pod-infer-deploy "${INFERENCE}" || rc=1
+  expect_on leaderworkerset-infer-lws "${INFERENCE}|${INFERENCE2}" || rc=1
+  expect_on pod-infer-deploy "${INFERENCE}|${INFERENCE2}" || rc=1
+  expect_on leaderworkerset-infer-pinned-lws "${INFERENCE2}" || rc=1
 
-  log "Objects on the training worker (${TRAINING})"
-  on "${TRAINING}" -n "${NS}" get jobs,jobsets,pods,workloads.kueue.x-k8s.io || true
-  log "Objects on the inference worker (${INFERENCE})"
-  on "${INFERENCE}" -n "${NS}" get leaderworkersets,pods,workloads.kueue.x-k8s.io || true
-  log "No inference objects may land on ${TRAINING}, and no training objects on ${INFERENCE}"
+  local c
+  for c in "${TRAINING}" "${INFERENCE}" "${INFERENCE2}"; do
+    log "Objects on ${c}"
+    on "${c}" -n "${NS}" get jobs,jobsets,leaderworkersets,pods,workloads.kueue.x-k8s.io 2>/dev/null || true
+  done
+  log "Cross checks: no inference pods on ${TRAINING}, no training pods on inference workers," \
+    "no pinned LWS pods on ${INFERENCE}"
   if on "${TRAINING}" -n "${NS}" get pods -o name | grep -qE 'infer-'; then echo "FAIL inference pods on ${TRAINING}"; rc=1; fi
-  if on "${INFERENCE}" -n "${NS}" get pods -o name | grep -qE 'train-'; then echo "FAIL training pods on ${INFERENCE}"; rc=1; fi
+  for c in "${INFERENCE}" "${INFERENCE2}"; do
+    if on "${c}" -n "${NS}" get pods -o name | grep -qE 'train-'; then echo "FAIL training pods on ${c}"; rc=1; fi
+  done
+  if on "${INFERENCE}" -n "${NS}" get pods -o name | grep -qE 'infer-pinned-lws'; then echo "FAIL pinned LWS pods on ${INFERENCE}"; rc=1; fi
   [[ ${rc} == 0 ]] && log "All placement checks passed" || log "Some placement checks failed"
   return ${rc}
 }
@@ -666,6 +757,6 @@ case "${1:-}" in
   setup) setup ;;
   cleanup-test) cleanup_test ;;
   all) setup; run_test ;;
-  delete) for c in "${HUB}" "${TRAINING}" "${INFERENCE}"; do kind delete cluster --name "${c}"; done ;;
+  delete) for c in "${CLUSTERS[@]}"; do kind delete cluster --name "${c}"; done ;;
   *) echo "usage: $0 setup|all|deploy|ocm|connect-addon|connect|test|cleanup-test|ocm-cleanup|delete" >&2; exit 1 ;;
 esac

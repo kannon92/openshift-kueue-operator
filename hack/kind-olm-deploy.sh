@@ -32,6 +32,8 @@
 #                         entry is copied to the kind nodes.
 #   RH_OPERATOR_INDEX     Red Hat operator index image
 #                         (default: registry.redhat.io/redhat/redhat-operator-index:v4.22)
+#   LWS_CHANNEL           OLM channel of the LeaderWorkerSet operator, e.g. stable-v1.0
+#                         (default: the channel in hack/manifests/lws-operator.yaml)
 #   PROMETHEUS_OPERATOR_VERSION  release the ServiceMonitor CRD is taken from (default: v0.80.0)
 #
 # Usage:
@@ -57,6 +59,7 @@ PULL_SECRET=${PULL_SECRET:-}
 RH_OPERATOR_INDEX=${RH_OPERATOR_INDEX:-registry.redhat.io/redhat/redhat-operator-index:v4.22}
 RH_CATALOG_NAME=redhat-operators
 OLM_NAMESPACE=olm
+LWS_CHANNEL=${LWS_CHANNEL:-}
 PROMETHEUS_OPERATOR_VERSION=${PROMETHEUS_OPERATOR_VERSION:-v0.80.0}
 NODE_RUNTIME=${KIND_EXPERIMENTAL_PROVIDER:-docker}
 
@@ -74,6 +77,8 @@ kc() { kubectl --context "${KCTX}" "$@"; }
 ensure_cluster() {
   if kind get clusters 2>/dev/null | grep -qx "${KIND_CLUSTER_NAME}"; then
     log "kind cluster '${KIND_CLUSTER_NAME}' already exists"
+    # The current KUBECONFIG may not know the cluster (for example a private one per run).
+    kind export kubeconfig --name "${KIND_CLUSTER_NAME}" >/dev/null 2>&1
   else
     log "Creating kind cluster '${KIND_CLUSTER_NAME}'"
     kind create cluster --name "${KIND_CLUSTER_NAME}"
@@ -192,7 +197,11 @@ install_jobset_lws() {
     kc -n kube-system create rolebinding "${sa}-auth-reader" \
       --role=extension-apiserver-authentication-reader \
       --serviceaccount="${ns}:${sa}" --dry-run=client -o yaml | kc apply -f - >/dev/null
-    sed "s/sourceNamespace: openshift-marketplace/sourceNamespace: ${OLM_NAMESPACE}/; s/source: redhat-operators/source: ${RH_CATALOG_NAME}/" \
+    local channel_expr=""
+    if [[ -n "${LWS_CHANNEL}" && "${op_manifest}" == *lws-operator* ]]; then
+      channel_expr="s/^  channel: .*/  channel: ${LWS_CHANNEL}/"
+    fi
+    sed "s/sourceNamespace: openshift-marketplace/sourceNamespace: ${OLM_NAMESPACE}/; s/source: redhat-operators/source: ${RH_CATALOG_NAME}/; ${channel_expr}" \
       "${REPO_ROOT}/${op_manifest}" | kc apply -f - >/dev/null
   done
 
