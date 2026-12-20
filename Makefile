@@ -121,11 +121,19 @@ undeploy-kind: operator-sdk
 	OPERATOR_SDK=$(OPERATOR_SDK) hack/kind-olm-deploy.sh cleanup
 
 # MultiKueue on kind: a hub plus training (Job, JobSet) and inference (LWS, Deployment)
-# workers. See hack/kind-multikueue.sh for variables (HUB_CLUSTER, TRAINING_CLUSTER, ...).
+# workers, connected through the OCM kueue-addon (MK_CONNECT=addon, default) or hand-made
+# kubeconfig Secrets (MK_CONNECT=secret). See hack/kind-multikueue.sh for variables.
 .PHONY: deploy-kind-multikueue
-deploy-kind-multikueue: operator-sdk
-	OPERATOR_SDK=$(OPERATOR_SDK) hack/kind-multikueue.sh deploy
-	hack/kind-multikueue.sh connect
+deploy-kind-multikueue: operator-sdk helm
+	OPERATOR_SDK=$(OPERATOR_SDK) HELM=$(HELM) hack/kind-multikueue.sh setup
+
+.PHONY: ocm-kind-multikueue
+ocm-kind-multikueue:
+	hack/kind-multikueue.sh ocm
+
+.PHONY: ocm-cleanup-kind-multikueue
+ocm-cleanup-kind-multikueue:
+	hack/kind-multikueue.sh ocm-cleanup
 
 .PHONY: test-kind-multikueue
 test-kind-multikueue:
@@ -212,6 +220,25 @@ ifeq (, $(shell which operator-sdk 2>/dev/null))
 	}
 else
 OPERATOR_SDK = $(shell which operator-sdk)
+endif
+endif
+
+.PHONY: helm
+HELM_VERSION ?= v3.17.3
+HELM ?= $(LOCALBIN)/helm
+helm: ## Download helm locally if necessary.
+ifeq (,$(wildcard $(HELM)))
+ifeq (, $(shell which helm 2>/dev/null))
+	@{ \
+	set -e ;\
+	mkdir -p $(dir $(HELM)) ;\
+	OS=$(shell go env GOOS) && ARCH=$(shell go env GOARCH) && \
+	curl -sSL https://get.helm.sh/helm-$(HELM_VERSION)-$${OS}-$${ARCH}.tar.gz | \
+	  tar -xzf - -C $(dir $(HELM)) --strip-components=1 $${OS}-$${ARCH}/helm ;\
+	chmod +x $(HELM) ;\
+	}
+else
+HELM = $(shell which helm)
 endif
 endif
 
