@@ -5,8 +5,10 @@
 #   1. Create the kind cluster if it does not exist.
 #   2. Install upstream OLM with operator-sdk (skipped if already installed).
 #   3. Install upstream cert-manager (required by the operator for webhook certs).
-#   4. Install the operator bundle with `operator-sdk run bundle`.
-#   5. Create the Kueue CR and wait for kueue-controller-manager.
+#   4. Optionally install the released JobSet and LeaderWorkerSet operators from the
+#      Red Hat operator index (needs a registry.redhat.io pull secret, see below).
+#   5. Install the operator bundle with `operator-sdk run bundle`.
+#   6. Create the Kueue CR and wait for kueue-controller-manager.
 #
 # Environment variables:
 #   KIND_CLUSTER_NAME     kind cluster name                       (default: kind)
@@ -20,10 +22,24 @@
 #   KUEUE_CR              Kueue CR manifest to apply, or "none" to skip
 #                         (default: test/e2e/bindata/assets/08_kueue_default.yaml)
 #
+#   INSTALL_JOBSET_LWS    auto|true|false (default: auto). auto installs the JobSet and
+#                         LWS operators when a registry.redhat.io pull secret is found.
+#   PULL_SECRET           auth file holding registry.redhat.io credentials. Default: the
+#                         first of ~/.config/containers/auth.json,
+#                         $XDG_RUNTIME_DIR/containers/auth.json, ~/.docker/config.json
+#                         that has a registry.redhat.io entry. An OpenShift pull secret
+#                         from console.redhat.com works too. Only the registry.redhat.io
+#                         entry is copied to the kind nodes.
+#   RH_OPERATOR_INDEX     Red Hat operator index image
+#                         (default: registry.redhat.io/redhat/redhat-operator-index:v4.22)
+#   PROMETHEUS_OPERATOR_VERSION  release the ServiceMonitor CRD is taken from (default: v0.80.0)
+#
 # Usage:
-#   hack/kind-olm-deploy.sh            # deploy
-#   hack/kind-olm-deploy.sh cleanup    # remove the operator, its namespace and the
-#                                      # kueue.x-k8s.io CRDs (keeps cluster, OLM, cert-manager)
+#   hack/kind-olm-deploy.sh                # deploy
+#   hack/kind-olm-deploy.sh cleanup        # remove the Kueue operator, its namespace and the
+#                                          # kueue.x-k8s.io CRDs (keeps cluster, OLM, cert-manager,
+#                                          # JobSet and LWS)
+#   hack/kind-olm-deploy.sh cleanup-deps   # remove the JobSet and LWS operators
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -35,6 +51,20 @@ BUNDLE_REPO=quay.io/redhat-user-workloads/kueue-operator-tenant/kueue-bundle-dev
 BUNDLE_SEARCH_DEPTH=${BUNDLE_SEARCH_DEPTH:-30}
 KUEUE_CR=${KUEUE_CR:-${REPO_ROOT}/test/e2e/bindata/assets/08_kueue_default.yaml}
 PACKAGE_NAME=kueue-operator
+
+INSTALL_JOBSET_LWS=${INSTALL_JOBSET_LWS:-auto}
+PULL_SECRET=${PULL_SECRET:-}
+RH_OPERATOR_INDEX=${RH_OPERATOR_INDEX:-registry.redhat.io/redhat/redhat-operator-index:v4.22}
+RH_CATALOG_NAME=redhat-operators
+OLM_NAMESPACE=olm
+PROMETHEUS_OPERATOR_VERSION=${PROMETHEUS_OPERATOR_VERSION:-v0.80.0}
+NODE_RUNTIME=${KIND_EXPERIMENTAL_PROVIDER:-docker}
+
+# namespace|operator service account|operator deployment|operand deployment|operator manifest|operand manifest
+DEPS=(
+  "openshift-jobset-operator|jobset-operator|jobset-operator|jobset-controller-manager|hack/manifests/jobset-operator.yaml|hack/manifests/jobset-operand.yaml"
+  "openshift-lws-operator|openshift-lws-operator|openshift-lws-operator|lws-controller-manager|hack/manifests/lws-operator.yaml|hack/manifests/lws-operand.yaml"
+)
 
 log() { echo "==> $*"; }
 
@@ -73,6 +103,137 @@ ensure_cert_manager() {
   kc apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
   kc -n cert-manager wait --for=condition=Available deploy --all --timeout=300s
 }
+
+# --- JobSet and LeaderWorkerSet operators ------------------------------------
+
+has_rh_auth() { [[ -f "$1" ]] && jq -e '.auths["registry.redhat.io"]' "$1" >/dev/null 2>&1; }
+
+find_pull_secret() {
+  if [[ -n "${PULL_SECRET}" ]]; then
+    has_rh_auth "${PULL_SECRET}" || { echo "PULL_SECRET ${PULL_SECRET} has no registry.redhat.io entry" >&2; exit 1; }
+    return
+  fi
+  local f
+  for f in "${HOME}/.config/containers/auth.json" "${XDG_RUNTIME_DIR:-/nonexistent}/containers/auth.json" "${HOME}/.docker/config.json"; do
+    if has_rh_auth "${f}"; then
+      PULL_SECRET="${f}"
+      return
+    fi
+  done
+}
+
+# Give every kind node's kubelet registry.redhat.io credentials, as kind documents for
+# private registries.
+configure_node_pull_secret() {
+  log "Copying registry.redhat.io credentials from ${PULL_SECRET} to the kind nodes"
+  local tmp node
+  tmp=$(mktemp)
+  chmod 600 "${tmp}"
+  jq '{auths: {"registry.redhat.io": .auths["registry.redhat.io"]}}' "${PULL_SECRET}" > "${tmp}"
+  for node in $(kind get nodes --name "${KIND_CLUSTER_NAME}"); do
+    "${NODE_RUNTIME}" cp "${tmp}" "${node}:/var/lib/kubelet/config.json"
+    "${NODE_RUNTIME}" exec "${node}" chmod 600 /var/lib/kubelet/config.json
+    "${NODE_RUNTIME}" exec "${node}" systemctl restart kubelet
+  done
+  rm -f "${tmp}"
+  kc wait --for=condition=Ready node --all --timeout=120s
+}
+
+ensure_rh_catalog() {
+  log "Creating CatalogSource ${RH_CATALOG_NAME} (${RH_OPERATOR_INDEX})"
+  kc apply -f - >/dev/null <<EOF
+apiVersion: operators.coreos.com/v1alpha1
+kind: CatalogSource
+metadata:
+  name: ${RH_CATALOG_NAME}
+  namespace: ${OLM_NAMESPACE}
+spec:
+  sourceType: grpc
+  image: ${RH_OPERATOR_INDEX}
+  displayName: Red Hat Operators
+  grpcPodConfig:
+    securityContextConfig: restricted
+EOF
+  timeout 600s bash -c "until [ \"\$(kubectl --context ${KCTX} -n ${OLM_NAMESPACE} get catalogsource ${RH_CATALOG_NAME} -o jsonpath='{.status.connectionState.lastObservedState}')\" = READY ]; do sleep 10; done"
+}
+
+install_jobset_lws() {
+  case "${INSTALL_JOBSET_LWS}" in
+    false) return ;;
+    true|auto) ;;
+    *) echo "INSTALL_JOBSET_LWS must be auto, true or false" >&2; exit 1 ;;
+  esac
+  find_pull_secret
+  if [[ -z "${PULL_SECRET}" ]]; then
+    if [[ "${INSTALL_JOBSET_LWS}" == "true" ]]; then
+      echo "No registry.redhat.io pull secret found; set PULL_SECRET" >&2
+      exit 1
+    fi
+    log "No registry.redhat.io pull secret found; skipping JobSet and LWS (the Kueue CR will report Degraded)"
+    return
+  fi
+
+  configure_node_pull_secret
+
+  # The operators create a ServiceMonitor before deploying their operand. Install the CRD
+  # before the operators start: they do not notice an API added after startup.
+  log "Installing ServiceMonitor CRD (prometheus-operator ${PROMETHEUS_OPERATOR_VERSION})"
+  kc apply --server-side -f "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/${PROMETHEUS_OPERATOR_VERSION}/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml" >/dev/null
+  kc wait --for=condition=Established crd/servicemonitors.monitoring.coreos.com --timeout=60s
+
+  ensure_rh_catalog
+
+  local dep ns sa op_deploy operand_deploy op_manifest operand_manifest csv
+  for dep in "${DEPS[@]}"; do
+    IFS='|' read -r ns sa op_deploy operand_deploy op_manifest operand_manifest <<<"${dep}"
+    log "Installing $(basename "${op_manifest}" .yaml) into ${ns}"
+    # OpenShift lets every service account read this ConfigMap; kind does not, and the
+    # operators exit on startup without it.
+    kc -n kube-system create rolebinding "${sa}-auth-reader" \
+      --role=extension-apiserver-authentication-reader \
+      --serviceaccount="${ns}:${sa}" --dry-run=client -o yaml | kc apply -f - >/dev/null
+    sed "s/sourceNamespace: openshift-marketplace/sourceNamespace: ${OLM_NAMESPACE}/; s/source: redhat-operators/source: ${RH_CATALOG_NAME}/" \
+      "${REPO_ROOT}/${op_manifest}" | kc apply -f - >/dev/null
+  done
+
+  for dep in "${DEPS[@]}"; do
+    IFS='|' read -r ns sa op_deploy operand_deploy op_manifest operand_manifest <<<"${dep}"
+    log "Waiting for the CSV in ${ns}"
+    timeout 600s bash -c "until [ -n \"\$(kubectl --context ${KCTX} -n ${ns} get subscriptions.operators.coreos.com -o jsonpath='{.items[0].status.installedCSV}')\" ]; do sleep 5; done"
+    csv=$(kc -n "${ns}" get subscriptions.operators.coreos.com -o jsonpath='{.items[0].status.installedCSV}')
+    kc -n "${ns}" wait --for=jsonpath='{.status.phase}'=Succeeded "csv/${csv}" --timeout=600s
+    kc apply -f "${REPO_ROOT}/${operand_manifest}" >/dev/null
+  done
+
+  for dep in "${DEPS[@]}"; do
+    IFS='|' read -r ns sa op_deploy operand_deploy op_manifest operand_manifest <<<"${dep}"
+    log "Waiting for ${operand_deploy}"
+    if ! timeout 300s bash -c "until kubectl --context ${KCTX} -n ${ns} get deploy ${operand_deploy} >/dev/null 2>&1; do sleep 5; done"; then
+      # An operator that started before an API it needs existed keeps failing; restart it once.
+      log "${operand_deploy} not created yet; restarting ${op_deploy}"
+      kc -n "${ns}" rollout restart "deploy/${op_deploy}"
+      timeout 300s bash -c "until kubectl --context ${KCTX} -n ${ns} get deploy ${operand_deploy} >/dev/null 2>&1; do sleep 5; done"
+    fi
+    kc -n "${ns}" rollout status "deploy/${operand_deploy}" --timeout=300s
+  done
+}
+
+cleanup_jobset_lws() {
+  kubectl config use-context "${KCTX}" >/dev/null
+  local dep ns sa op_deploy operand_deploy op_manifest operand_manifest
+  for dep in "${DEPS[@]}"; do
+    IFS='|' read -r ns sa op_deploy operand_deploy op_manifest operand_manifest <<<"${dep}"
+    log "Removing ${ns}"
+    kc delete -f "${REPO_ROOT}/${operand_manifest}" --ignore-not-found --timeout=120s || true
+    kc -n "${ns}" delete subscriptions.operators.coreos.com --all --ignore-not-found
+    kc -n "${ns}" delete csv --all --ignore-not-found
+    kc delete namespace "${ns}" --ignore-not-found --timeout=300s
+    kc -n kube-system delete rolebinding "${sa}-auth-reader" --ignore-not-found
+  done
+  kc -n "${OLM_NAMESPACE}" delete catalogsource "${RH_CATALOG_NAME}" --ignore-not-found
+}
+
+# --- Kueue operator ----------------------------------------------------------
 
 resolve_bundle_image() {
   if [[ -n "${BUNDLE_IMAGE:-}" ]]; then
@@ -118,6 +279,8 @@ apply_kueue_cr() {
   log "Waiting for kueue-controller-manager"
   timeout 300s bash -c "until kubectl --context ${KCTX} -n ${NAMESPACE} get deploy kueue-controller-manager >/dev/null 2>&1; do sleep 5; done"
   kc -n "${NAMESPACE}" rollout status deploy/kueue-controller-manager --timeout=300s
+  kc wait kueue/cluster --for=jsonpath='{.status.conditions[?(@.type=="Available")].status}'=True --timeout=300s \
+    || log "Kueue CR did not report Available=True"
   kc get kueue cluster -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
 }
 
@@ -127,9 +290,22 @@ cleanup() {
   kc delete kueue cluster --ignore-not-found --timeout=120s || true
   log "Removing operator"
   ensure_operator_sdk
-  "${OPERATOR_SDK}" cleanup "${PACKAGE_NAME}" --namespace "${NAMESPACE}" --timeout 5m
+  "${OPERATOR_SDK}" cleanup "${PACKAGE_NAME}" --namespace "${NAMESPACE}" --timeout 5m \
+    || log "operator-sdk cleanup failed (operator not installed?); continuing"
   log "Deleting namespace ${NAMESPACE} and operand (kueue.x-k8s.io) CRDs"
   kc delete namespace "${NAMESPACE}" --ignore-not-found --timeout=300s
+  # With the Kueue controller gone, nothing removes the finalizers on leftover Kueue objects
+  # (for example from an interrupted e2e run), and deleting their CRDs would hang.
+  local crd obj
+  for crd in $(kc get crd -o name | grep '\.kueue\.x-k8s\.io$' | sed 's|.*/||'); do
+    for obj in $(kc get "${crd}" -A -o jsonpath='{range .items[?(@.metadata.finalizers)]}{.metadata.namespace}{"/"}{.metadata.name}{"\n"}{end}'); do
+      if [[ "${obj}" == /* ]]; then
+        kc patch "${crd}" "${obj#/}" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+      else
+        kc -n "${obj%%/*}" patch "${crd}" "${obj#*/}" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null
+      fi
+    done
+  done
   kc get crd -o name | grep '\.kueue\.x-k8s\.io$' | xargs -r kubectl --context "${KCTX}" delete --timeout=300s
 }
 
@@ -139,6 +315,7 @@ case "${1:-deploy}" in
     ensure_operator_sdk
     ensure_olm
     ensure_cert_manager
+    install_jobset_lws
     install_bundle
     apply_kueue_cr
     log "Done. Run e2e tests with: KUBECONFIG=\${HOME}/.kube/config make test-e2e"
@@ -146,8 +323,11 @@ case "${1:-deploy}" in
   cleanup)
     cleanup
     ;;
+  cleanup-deps)
+    cleanup_jobset_lws
+    ;;
   *)
-    echo "usage: $0 [deploy|cleanup]" >&2
+    echo "usage: $0 [deploy|cleanup|cleanup-deps]" >&2
     exit 1
     ;;
 esac
